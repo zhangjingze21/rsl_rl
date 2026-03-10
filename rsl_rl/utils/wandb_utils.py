@@ -10,7 +10,8 @@ from dataclasses import asdict
 from torch.utils.tensorboard import SummaryWriter
 
 try:
-    import wandb
+    # import wandb
+    import swanlab as wandb
 except ModuleNotFoundError:
     raise ModuleNotFoundError("Wandb is required to log to Weights and Biases.")
 
@@ -71,10 +72,12 @@ class WandbSummaryWriter(SummaryWriter):
         self.store_config(env_cfg, runner_cfg, alg_cfg, policy_cfg)
 
     def save_model(self, model_path, iter):
-        wandb.save(model_path, base_path=os.path.dirname(model_path))
+        # wandb.save(model_path, base_path=os.path.dirname(model_path))
+        pass
 
     def save_file(self, path, iter=None):
-        wandb.save(path, base_path=os.path.dirname(path))
+        # wandb.save(path, base_path=os.path.dirname(path))
+        pass
 
     """
     Private methods.
