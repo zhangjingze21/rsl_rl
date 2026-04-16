@@ -99,6 +99,7 @@ class OnPolicyRunner:
         self.num_steps_per_env = self.cfg["num_steps_per_env"]
         self.save_interval = self.cfg["save_interval"]
         self.empirical_normalization = self.cfg["empirical_normalization"]
+        self.freeze_empirical_normalization = bool(self.cfg.get("freeze_empirical_normalization", False))
         if self.empirical_normalization:
             self.obs_normalizer = EmpiricalNormalization(shape=[num_obs], until=1.0e8).to(self.device)
             self.privileged_obs_normalizer = EmpiricalNormalization(shape=[num_privileged_obs], until=1.0e8).to(
@@ -167,6 +168,11 @@ class OnPolicyRunner:
         obs, extras = self.env.get_observations()
         privileged_obs = extras["observations"].get(self.privileged_obs_type, obs)
         obs, privileged_obs = obs.to(self.device), privileged_obs.to(self.device)
+        obs = self.obs_normalizer(obs)
+        if self.privileged_obs_type is not None:
+            privileged_obs = self.privileged_obs_normalizer(privileged_obs)
+        else:
+            privileged_obs = obs
         self.train_mode()  # switch to train mode (for dropout for example)
 
         # Book keeping
@@ -419,13 +425,37 @@ class OnPolicyRunner:
     def load(self, path: str, load_optimizer: bool = True):
         loaded_dict = torch.load(path, weights_only=False)
         # -- Load model
-        resumed_training = self.alg.policy.load_state_dict(loaded_dict["model_state_dict"])
+        load_state_result = self.alg.policy.load_state_dict(loaded_dict["model_state_dict"])
+        if isinstance(load_state_result, dict):
+            resumed_training = bool(load_state_result.get("resume_training", False))
+            load_obs_norm = bool(load_state_result.get("load_obs_norm", resumed_training))
+            load_privileged_obs_norm = bool(load_state_result.get("load_privileged_obs_norm", resumed_training))
+            load_iteration = bool(load_state_result.get("load_iteration", resumed_training))
+            obs_norm_key = load_state_result.get("obs_norm_key", "obs_norm_state_dict")
+            privileged_obs_norm_key = load_state_result.get(
+                "privileged_obs_norm_key", "privileged_obs_norm_state_dict"
+            )
+        else:
+            resumed_training = bool(load_state_result)
+            load_obs_norm = resumed_training
+            load_privileged_obs_norm = resumed_training
+            load_iteration = resumed_training
+            obs_norm_key = "obs_norm_state_dict"
+            privileged_obs_norm_key = "privileged_obs_norm_state_dict"
         # -- Load RND model if used
         if self.alg.rnd:
             self.alg.rnd.load_state_dict(loaded_dict["rnd_state_dict"])
         # -- Load observation normalizer if used
         if self.empirical_normalization:
-            if resumed_training:
+            if isinstance(load_state_result, dict):
+                if load_obs_norm and obs_norm_key in loaded_dict:
+                    self.obs_normalizer.load_state_dict(loaded_dict[obs_norm_key])
+                if load_privileged_obs_norm:
+                    if privileged_obs_norm_key in loaded_dict:
+                        self.privileged_obs_normalizer.load_state_dict(loaded_dict[privileged_obs_norm_key])
+                    elif obs_norm_key in loaded_dict:
+                        self.privileged_obs_normalizer.load_state_dict(loaded_dict[obs_norm_key])
+            elif resumed_training:
                 # if a previous training is resumed, the actor/student normalizer is loaded for the actor/student
                 # and the critic/teacher normalizer is loaded for the critic/teacher
                 self.obs_normalizer.load_state_dict(loaded_dict["obs_norm_state_dict"])
@@ -443,7 +473,7 @@ class OnPolicyRunner:
             if self.alg.rnd:
                 self.alg.rnd_optimizer.load_state_dict(loaded_dict["rnd_optimizer_state_dict"])
         # -- load current learning iteration
-        if resumed_training:
+        if load_iteration:
             self.current_learning_iteration = loaded_dict["iter"]
         return loaded_dict["infos"]
 
@@ -466,8 +496,12 @@ class OnPolicyRunner:
             self.alg.rnd.train()
         # -- Normalization
         if self.empirical_normalization:
-            self.obs_normalizer.train()
-            self.privileged_obs_normalizer.train()
+            if self.freeze_empirical_normalization:
+                self.obs_normalizer.eval()
+                self.privileged_obs_normalizer.eval()
+            else:
+                self.obs_normalizer.train()
+                self.privileged_obs_normalizer.train()
 
     def eval_mode(self):
         # -- PPO
