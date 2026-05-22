@@ -3,6 +3,9 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
+# python
+import os
+
 # torch
 import torch
 import torch.nn as nn
@@ -57,6 +60,7 @@ class Distillation:
         self.gradient_length = gradient_length
         self.learning_rate = learning_rate
         self.max_grad_norm = max_grad_norm
+        self.finite_checks = os.environ.get("RSL_RL_DISTILL_FINITE_CHECKS", "0") == "1"
 
         # initialize the loss function
         if loss_type == "mse":
@@ -67,6 +71,80 @@ class Distillation:
             raise ValueError(f"Unknown loss type: {loss_type}. Supported types are: mse, huber")
 
         self.num_updates = 0
+
+    def _assert_finite(self, name: str, tensor: torch.Tensor) -> None:
+        if not self.finite_checks:
+            return
+        if torch.isfinite(tensor).all():
+            return
+
+        finite_mask = torch.isfinite(tensor)
+        bad_count = int((~finite_mask).sum().item())
+        bad_indices = torch.nonzero(~finite_mask, as_tuple=False)
+        first_bad = bad_indices[:8].detach().cpu().tolist()
+        finite_values = tensor[finite_mask]
+        if finite_values.numel() > 0:
+            finite_min = float(finite_values.min().detach().cpu().item())
+            finite_max = float(finite_values.max().detach().cpu().item())
+        else:
+            finite_min = float("nan")
+            finite_max = float("nan")
+        raise FloatingPointError(
+            f"Non-finite tensor in Distillation.{name}: "
+            f"rank={self.gpu_global_rank}, update={self.num_updates}, "
+            f"shape={tuple(tensor.shape)}, bad_count={bad_count}, "
+            f"first_bad_indices={first_bad}, finite_min={finite_min}, finite_max={finite_max}"
+        )
+
+    def _assert_student_gradients_finite(self) -> None:
+        if not self.finite_checks:
+            return
+
+        total_norm_sq = torch.zeros((), device=self.device, dtype=torch.float64)
+        max_abs = -1.0
+        max_name = None
+        max_shape = None
+        for name, param in self.policy.student.named_parameters():
+            grad = param.grad
+            if grad is None:
+                continue
+            finite_mask = torch.isfinite(grad)
+            if not finite_mask.all():
+                bad_count = int((~finite_mask).sum().item())
+                bad_indices = torch.nonzero(~finite_mask, as_tuple=False)
+                first_bad = bad_indices[:8].detach().cpu().tolist()
+                finite_values = grad[finite_mask]
+                if finite_values.numel() > 0:
+                    finite_min = float(finite_values.min().detach().cpu().item())
+                    finite_max = float(finite_values.max().detach().cpu().item())
+                else:
+                    finite_min = float("nan")
+                    finite_max = float("nan")
+                raise FloatingPointError(
+                    f"Non-finite gradient in Distillation.update: "
+                    f"rank={self.gpu_global_rank}, update={self.num_updates}, "
+                    f"param={name}, shape={tuple(grad.shape)}, bad_count={bad_count}, "
+                    f"first_bad_indices={first_bad}, finite_min={finite_min}, finite_max={finite_max}"
+                )
+
+            grad_abs_max = float(grad.detach().abs().max().cpu().item())
+            if grad_abs_max > max_abs:
+                max_abs = grad_abs_max
+                max_name = name
+                max_shape = tuple(grad.shape)
+            grad64 = grad.detach().to(dtype=torch.float64)
+            total_norm_sq = total_norm_sq + torch.sum(grad64 * grad64)
+
+        total_norm = torch.sqrt(total_norm_sq)
+        self._assert_finite("update.grad_norm_float64", total_norm)
+        total_norm_value = float(total_norm.detach().cpu().item())
+        if total_norm_value > 1.0e12:
+            raise FloatingPointError(
+                f"Exploding gradient norm in Distillation.update: "
+                f"rank={self.gpu_global_rank}, update={self.num_updates}, "
+                f"grad_norm_float64={total_norm_value}, max_abs_grad={max_abs}, "
+                f"max_abs_param={max_name}, max_abs_shape={max_shape}"
+            )
 
     def init_storage(
         self, training_type, num_envs, num_transitions_per_env, student_obs_shape, teacher_obs_shape, actions_shape
@@ -84,9 +162,15 @@ class Distillation:
         )
 
     def act(self, obs, teacher_obs):
+        self._assert_finite("act.obs", obs)
+        self._assert_finite("act.teacher_obs", teacher_obs)
         # compute the actions
-        self.transition.actions = self.policy.act(obs).detach()
-        self.transition.privileged_actions = self.policy.evaluate(teacher_obs).detach()
+        actions = self.policy.act(obs)
+        privileged_actions = self.policy.evaluate(teacher_obs)
+        self._assert_finite("act.student_actions", actions)
+        self._assert_finite("act.teacher_actions", privileged_actions)
+        self.transition.actions = actions.detach()
+        self.transition.privileged_actions = privileged_actions.detach()
         # record the observations
         self.transition.observations = obs
         self.transition.privileged_observations = teacher_obs
@@ -111,12 +195,16 @@ class Distillation:
             self.policy.reset(hidden_states=self.last_hidden_states)
             self.policy.detach_hidden_states()
             for obs, _, _, privileged_actions, dones in self.storage.generator():
+                self._assert_finite("update.obs", obs)
+                self._assert_finite("update.privileged_actions", privileged_actions)
 
                 # inference the student for gradient computation
                 actions = self.policy.act_inference(obs)
+                self._assert_finite("update.student_actions", actions)
 
                 # behavior cloning loss
                 behavior_loss = self.loss_fn(actions, privileged_actions)
+                self._assert_finite("update.behavior_loss", behavior_loss)
 
                 # total loss
                 loss = loss + behavior_loss
@@ -129,8 +217,14 @@ class Distillation:
                     loss.backward()
                     if self.is_multi_gpu:
                         self.reduce_parameters()
+                    self._assert_student_gradients_finite()
                     if self.max_grad_norm is not None:
-                        torch.nn.utils.clip_grad_norm_(self.policy.student.parameters(), self.max_grad_norm)
+                        grad_norm = torch.nn.utils.clip_grad_norm_(
+                            self.policy.student.parameters(),
+                            self.max_grad_norm,
+                            error_if_nonfinite=True,
+                        )
+                        self._assert_finite("update.grad_norm", grad_norm)
                     self.optimizer.step()
                     self.policy.detach_hidden_states()
                     loss = 0
